@@ -9,7 +9,7 @@
 # Format per row: [country, "City, Country", lat, lng, tz_name, tz_offset].
 # The full index is loaded ONCE at process start — cheap under the persistent MCP process
 # (would have been reloaded on every call under the old per-call-spawn supergateway).
-import os, csv, re, sqlite3, threading, difflib
+import os, csv, re, sqlite3, threading, difflib, unicodedata
 
 def _find_csv():
     # 1) a local override next to this file wins (lets us ship a curated CSV later)
@@ -472,7 +472,7 @@ def _pick(cands, country_hint):
             return ind[0]
     return cands[0]
 
-def resolve_place(place):
+def _resolve_india_first(place):
     """place: free string like 'Kolkata', 'Kolkata, India', 'Aurangabad, Maharashtra', 'Pune Maharashtra India', 'London, UK'.
     Returns {name,country,lat,lng,tz,off,matched, ambiguous, alternatives} or None if nothing sensible is found.
     KJ-GEO-2026-11-16: canonical well-known cities first, Indian state words respected, and an ambiguity report (other cities with the
@@ -604,3 +604,208 @@ def resolve_place(place):
         if r:
             return _fin(r, k)
     return None
+
+
+# --- KJ-GEO3-2026-12-30: places outside India -----------------------------------------------------------------------------------
+# WHY: a state or province outside India was read as an unknown country and then ignored, so the first row of the name won: "San Jose" and
+# "San Jose, California" gave Panama, "Dallas, Texas" gave Australia, "Portland, Maine" gave Australia. A country alone ("India", "USA") was
+# matched to a village of that name. kj_world_places.db holds 165,352 places outside India with state, country and population (GeoNames, CC BY
+# 4.0), read from disk. An answer inside India is never changed here, and an answer that was already right keeps its exact coordinates.
+_WDB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kj_world_places.db")
+_WDB = None
+_W_COUNTRY = {"usa":"US","us":"US","u s a":"US","u s":"US","america":"US","united states of america":"US","uk":"GB","u k":"GB","great britain":"GB","britain":"GB",
+ "gb":"GB","uae":"AE","u a e":"AE","emirates":"AE","holland":"NL","the netherlands":"NL","burma":"MM","ceylon":"LK","turkiye":"TR","ksa":"SA","korea":"KR",
+ "czech republic":"CZ","russian federation":"RU","viet nam":"VN","nz":"NZ","aus":"AU","ivory coast":"CI","congo":"CD","drc":"CD","macau":"MO","swaziland":"SZ","macedonia":"MK",
+ "trinidad":"TT","trinidad tobago":"TT","bosnia":"BA","palestine":"PS","east timor":"TL","persia":"IR","india":"IN","bharat":"IN","hindustan":"IN"}
+_W_STATE = {k: ("US", k.upper()) for k in ("al ak az ar ca co ct de fl ga hi id il in ia ks ky la me md ma mi mn ms mo mt ne nv nh nj nm ny nc nd oh ok or pa ri sc sd "
+ "tn tx ut vt va wa wv wi wy dc").split()}
+_W_STATE.update({"calif": ("US", "CA"), "washington dc": ("US", "DC"), "district of columbia": ("US", "DC"), "d c": ("US", "DC"), "new york state": ("US", "NY"), "washington state": ("US", "WA")})
+_W_STATE2 = {"ab": ("CA", "01"), "bc": ("CA", "02"), "mb": ("CA", "03"), "nb": ("CA", "04"), "nl": ("CA", "05"), "ns": ("CA", "07"), "on": ("CA", "08"), "pe": ("CA", "09"), "pei": ("CA", "09"),
+ "qc": ("CA", "10"), "sk": ("CA", "11"), "nsw": ("AU", "02"), "vic": ("AU", "07"), "qld": ("AU", "04"), "tas": ("AU", "06"), "act": ("AU", "01"), "wa": ("AU", "08"), "sa": ("AU", "05"),
+ "nt": ("AU", "03"), "ca": ("CA", None)}
+
+_UK_COUNTIES = set("surrey kent essex sussex suffolk norfolk cornwall devon dorset somerset wiltshire hampshire berkshire oxfordshire buckinghamshire hertfordshire middlesex "
+ "bedfordshire cambridgeshire lincolnshire leicestershire warwickshire staffordshire shropshire derbyshire cheshire lancashire yorkshire cumbria northumberland durham rutland".split())
+
+def _wnorm(s):
+    s = "".join(c for c in unicodedata.normalize("NFKD", str(s or "")) if not 0x300 <= ord(c) <= 0x36f)
+    return _norm(re.sub(r"['\u2019]", "", s))
+
+def _wq(sql, args):
+    global _WDB
+    with _DB_LOCK:
+        if _WDB is None:
+            if not os.path.exists(_WDB_PATH):
+                return []
+            _WDB = sqlite3.connect("file:" + _WDB_PATH + "?mode=ro&immutable=1", uri=True, check_same_thread=False)
+        return _WDB.execute(sql, args).fetchall()
+
+def _wscopes(tail):
+    """What a word after the city can mean outside India, in the order to try: [(country code, state code or None)]. strong: a US or Canadian state or a country."""
+    t = _wnorm(tail)
+    out = []
+    if t in _W_STATE:
+        out.append(_W_STATE[t])
+    if t in _W_STATE2:
+        out.append(_W_STATE2[t])
+    st = [tuple(r) for r in _wq("SELECT cc,a1 FROM s WHERE key=?", (t,))]
+    out += sorted((s for s in st if s not in out), key=lambda s: s[0] not in ("US", "CA", "AU", "GB"))
+    cc = [r[0] for r in _wq("SELECT cc FROM c WHERE key=?", (t,))] or ([_W_COUNTRY[t]] if t in _W_COUNTRY else [])
+    out += [(c, None) for c in cc]
+    if len(t) == 2 and t != "in" and (t.upper(), None) not in out and _wq("SELECT 1 FROM c WHERE cc=?", (t.upper(),)):   # "Berlin, DE"
+        out.append((t.upper(), None))
+    return out
+
+def _wrows(key, scope=None):
+    """Places outside India with this name, largest first. Another spelling counts only when no place carries the name itself."""
+    if not key:
+        return []
+    keys = [key]
+    for a, b in (("st ", "saint "), ("ft ", "fort "), ("mt ", "mount ")):
+        if key.startswith(a):
+            keys.append(b + key[len(a):])
+        elif key.startswith(b):
+            keys.append(a + key[len(b):])
+    q = ("SELECT p.name,p.cc,p.a1,p.lat,p.lng,p.tz,p.off,p.pop,p.cap,k.main+(p.part=0),(SELECT name FROM c WHERE c.cc=p.cc),(SELECT name FROM s WHERE s.cc=p.cc AND s.a1=p.a1) "
+         "FROM k JOIN p ON p.id=k.id WHERE k.key IN (%s)" % ",".join("?" * len(keys)))
+    args = list(keys)
+    if scope:
+        q += " AND p.cc=?"; args.append(scope[0])
+        if scope[1]:
+            q += " AND p.a1=?"; args.append(scope[1])
+    rows = _wq(q, args)
+    top = max((r[9] for r in rows), default=0)   # 2: the name itself, a town of its own; 1: a city quarter or another spelling
+    rows = [r for r in rows if r[9] == top]
+    rows.sort(key=lambda r: (-r[7], -r[8], r[0]))
+    return [{"name": r[0], "country": r[10], "state": "" if _wnorm(r[0]) in _wnorm(r[11]) else r[11] or "", "lat": r[3], "lng": r[4], "tz": r[5], "off": r[6], "pop": r[7], "cc": r[1], "a1": r[2]} for r in rows]
+
+def _win(r, scope):
+    """True when an earlier answer already lies in that country and state (nearest known place decides)."""
+    near = _wq("SELECT cc,a1,lat,lng FROM p WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?", (r["lat"] - 0.3, r["lat"] + 0.3, r["lng"] - 0.3, r["lng"] + 0.3))
+    if not near:
+        return False
+    c = min(near, key=lambda n: (n[2] - r["lat"]) ** 2 + (n[3] - r["lng"]) ** 2)
+    return c[0] == scope[0] and (not scope[1] or c[1] == scope[1])
+
+def _wout(best, key, others=(), old=None, guess=False):
+    if old and not _far(old, best) and len(old.get("name", "")) < 60:   # the earlier answer is this same town: keep it to the last digit
+        return old if not guess else {**old, "ambiguous": True, "alternatives": old.get("alternatives") or [{k: old.get(k, "") for k in ("name", "state", "country", "lat", "lng")}]}
+    alts = [{k: c[k] for k in ("name", "state", "country", "lat", "lng")} for c in others if c is not best and _far(c, best, 0.3) and c["pop"] >= 1000 and c["pop"] * 10 >= best["pop"]][:3]
+    if guess and not alts:
+        alts = [{k: best[k] for k in ("name", "state", "country", "lat", "lng")}]
+    return {**{k: best[k] for k in ("name", "country", "state", "lat", "lng", "tz", "off")}, "matched": key, "ambiguous": bool(alts), "alternatives": alts, "source": "world"}
+
+def _wonly(place):
+    """'USA', 'Nepal', 'California': a country or state without a city. A city that shares the name stays ("New York", "Singapore", "Luxembourg")."""
+    t = _wnorm(place)
+    if t in _CANON_IDX or len(t) < 2:
+        return False
+    cc = [r[0] for r in _wq("SELECT cc FROM c WHERE key=?", (t,))] or ([_W_COUNTRY[t]] if t in _W_COUNTRY and len(t) > 2 or t in ("us", "uk") else [])
+    st = _wq("SELECT cc,a1 FROM s WHERE key=? AND cc IN ('US','CA')", (t,))
+    if not cc and not st:
+        return False
+    return not any(c["pop"] >= 50000 for s in [(c, None) for c in cc] + [tuple(s) for s in st] for c in _wrows(t, s) if _wnorm(c["name"]) == t)
+
+def _wsplit(place):
+    """(city, [tails]). Without a comma the country and state words at the end are taken off: "San Jose CA USA", "Toronto Canada"."""
+    parts = [p for p in re.split(r"[,/;]", str(place)) if p.strip()]
+    if len(parts) > 1:
+        return _wnorm(parts[0]), parts[1:]
+    raw = str(place).split()
+    tails = []
+    while len(raw) > 1 and len(tails) < 2 and not (_wrows(_wnorm(" ".join(raw))) or _INDEX.get(_wnorm(" ".join(raw))) or _db_rows(_norm(" ".join(raw)))):
+        for n in (4, 3, 2, 1):
+            tail = " ".join(raw[-n:])
+            if len(raw) > n and (len(_wnorm(tail)) > 3 or tail.isupper()) and _wscopes(tail):
+                tails.insert(0, tail); raw = raw[:-n]
+                break
+        else:
+            break
+    return _wnorm(" ".join(raw)), tails
+
+def _world(place, old):
+    city, tails = _wsplit(place)
+    if not city:
+        return old
+    if not tails:
+        if _wonly(place):   # "Panama" gave Panama City and still does; "India" gave a village and now asks for a city
+            t = _wnorm(place); cc = [x[0] for x in _wq("SELECT cc FROM c WHERE key=?", (t,))]
+            return old if old and any(c != "IN" and _win(old, (c, None)) for c in cc) else None
+        if _norm(place) in _STATES and city not in _CANON_IDX and old and old["country"] != "India":   # "Goa"
+            return None
+        if city in _CANON_IDX or (old and old["country"] == "India"):
+            return old
+        rows = _wrows(city)
+        return _wout(rows[0], city, rows, old) if rows else old
+    scopes = [_wscopes(t) for t in tails]
+    country = next((s[0] for sc in reversed(scopes) for s in sc[-1:] if s[1] is None), None) if len(tails) > 1 else None
+    if any((s[0] == "IN" and s[1] is None) for sc in scopes for s in sc):
+        return old
+    if not any(scopes):   # an Indian state without a match there never turns into a town abroad ("Bar, Bihar")
+        t = _norm(tails[-1]); t = _STATE_ALIASES.get(t, t)
+        if _STATE_ABBR.get(t, t) in _STATES:
+            return old
+    in_india = bool(old) and old["country"] == "India"
+    if in_india:
+        # an Indian answer stays: the state or district word fitted, or the word means nothing outside India
+        t = _norm(tails[0]); t = _STATE_ALIASES.get(t, t); st = _STATE_ABBR.get(t, t)
+        if country in (None, "IN") and (old.get("state") == st and not old["ambiguous"] or t in _STATES):
+            return old
+        if len(tails) == 1 and _wnorm(tails[0]) == "in" and any(_weight(c)[0] for c in _db_rows(city)):
+            return old
+    elif len(tails) == 1 and _wnorm(tails[0]) == "in":   # "Mumbai, IN" is India, "Gary, IN" is Indiana
+        r = _pick_india(_ALIASES.get(city, city), None, None)
+        if r and any(_weight(c)[0] for c in _db_rows(_ALIASES.get(city, city))):
+            return (_resolve_india_first(place + "dia") or r)
+    states = [s for sc in scopes for s in sc if s[1]]
+    if country:
+        states = [s for s in states if s[0] == country]
+        wide = [(country, None)]
+    else:
+        wide = [s for sc in scopes for s in sc if not s[1]]
+    if in_india and not wide and not any(s[0] in ("US", "CA", "AU", "GB", "PK", "BD", "NP", "LK") for s in states):
+        return old
+    found = [(s, _wrows(city, s)) for s in states + wide]
+    found = [(s, r) for s, r in found if r]
+    if found:
+        # a word with two meanings ("Atlanta, Georgia", "Tbilisi, Georgia"): the larger town; a two letter code keeps the order above
+        short = len(_wnorm(tails[0])) <= 3
+        state_hit = [f for f in found if f[0][1]]
+        s, rows = found[0] if short or (country and state_hit) else max(found, key=lambda f: f[1][0]["pop"])
+        return _wout(rows[0], city, rows if not s[1] else (), old)
+    if in_india and len(_wnorm(tails[0])) <= 3 and len(tails) == 1:   # "Panaji, GA" is Goa
+        return old
+    if old and not in_india and any(_win(old, s) for s in states + wide):
+        return old
+    for cc in dict.fromkeys(s[0] for s in states + wide):   # the name is not in that state: the largest one in that country, marked as a guess
+        rows = _wrows(city, (cc, None))
+        if rows:
+            return _wout(rows[0], city, rows, old, guess=True)
+    if states or wide:   # not in that country at all ("Dhaka, Pakistan" before 1971): the largest town of that name, marked as a guess
+        if city in _CANON_IDX:
+            old = {**_CANON_IDX[city][0], "matched": city, "alternatives": []}
+        rows = [] if city in _CANON_IDX else _wrows(city)
+        if wide and city not in _CANON_IDX and (("GB", None) in wide and city in _UK_COUNTIES or not rows or rows[0]["pop"] < 100000):
+            return None   # "Kuna, UK", "Surrey, UK": another country is a wrong chart, so the tool asks for the city
+        if rows:
+            return _wout(rows[0], city, rows, old, guess=True)
+        return _wout({**old, "pop": 0}, city, (), old, guess=True) if old and len(old["name"]) < 60 else None
+    if in_india:
+        return old
+    rows = _wrows(city)   # the word after the comma is unknown ("San Jose, Bay Area")
+    return _wout(rows[0], city, rows, old, guess=True) if rows and city not in _CANON_IDX else old
+
+def resolve_place(place):
+    """Free text -> {name,country,state,lat,lng,tz,off,matched,ambiguous,alternatives} or None. India first (above), then the world list."""
+    old = _resolve_india_first(place)
+    if not place or not str(place).strip():
+        return old
+    try:
+        plain = "".join(c for c in unicodedata.normalize("NFKD", str(place)) if not 0x300 <= ord(c) <= 0x36f)
+        if plain != str(place) and plain.isascii():   # "San Jos\u00e9", "Bhop\u0101l"
+            old = _resolve_india_first(plain) or old
+            place = plain
+        return _world(str(place), old)
+    except Exception:
+        return old
+# --- end KJ-GEO3 ----------------------------------------------------------------------------------------------------------------------------
